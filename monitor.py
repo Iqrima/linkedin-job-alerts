@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 # --- CONFIGURATION ---
 KEYWORDS = '("Junior DevOps Engineer" OR "Junior DevOps" OR "Associate DevOps Engineer" OR "Entry Level DevOps Engineer")'
 LOCATION = "India"
-TIME_FILTER = "r86400"  # r86400 (24h) for your first test run; switch to r3600 (1h) after testing
+TIME_FILTER = "r3600"  # r86400 (24h) for your first test run; switch to r3600 (1h) after testing
 
 BAD_TITLES = ["senior", "sr.", "lead", "principal", "staff", "architect", "manager", "director"]
 MUST_HAVE_SKILLS = ["aws", "docker", "linux", "ci/cd", "kubernetes", "terraform", "jenkins", "github actions"]
