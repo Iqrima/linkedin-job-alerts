@@ -3,6 +3,9 @@ name: LinkedIn Job Alert
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: linkedin-job-alert
   cancel-in-progress: false
@@ -10,8 +13,13 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,9 +35,11 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python monitor.py
 
-      - name: Save seen jobs
+      - name: Save seen and rejected jobs
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_jobs.json || true
-          git diff --staged --quiet || (git commit -m "Update seen jobs" && git push)
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in seen_jobs.json rejected_jobs.csv; do
+            [ -f "$f" ] && git add "$f"
+          done
+          git diff --staged --quiet || (git commit -m "Update seen and rejected jobs [skip ci]" && git push)
