@@ -1,25 +1,42 @@
+import csv
 import json
 import os
 import random
 import re
 import time
+
 import requests
 from bs4 import BeautifulSoup
 
 # --- CONFIGURATION ---
-KEYWORDS = '("Junior DevOps Engineer" OR "Junior DevOps" OR "Associate DevOps Engineer" OR "Entry Level DevOps Engineer")'
+KEYWORDS = (
+    '("Junior DevOps Engineer" OR "Junior DevOps" OR "Associate DevOps Engineer" '
+    'OR "Entry Level DevOps Engineer" OR "Junior Cloud Engineer" '
+    'OR "Junior Site Reliability Engineer")'
+)
 LOCATION = "India"
-TIME_FILTER = "r3600"  # r86400 (24h) for your first test run; switch to r3600 (1h) after testing
+TIME_FILTER = "r10800"  # last 3 hours; duplicates are skipped using SEEN_FILE
 
-BAD_TITLES = ["senior", "sr.", "lead", "principal", "staff", "architect", "manager", "director"]
-MUST_HAVE_SKILLS = ["aws", "docker", "linux", "ci/cd", "kubernetes", "terraform", "jenkins", "github actions"]
-EXCLUDE_PHRASES = ["5+ years", "6+ years", "7+ years", "8+ years", "10+ years"]
+# each skill lists its other spellings, so "k8s" + "kubernetes" counts once
+SKILLS = {
+    "aws": ["aws"], "azure": ["azure"], "gcp": ["gcp", "google cloud"],
+    "docker": ["docker"], "linux": ["linux"], "bash": ["bash", "shell scripting"],
+    "ci/cd": ["ci/cd", "ci-cd"], "kubernetes": ["kubernetes", "k8s"],
+    "terraform": ["terraform"], "ansible": ["ansible"], "helm": ["helm"],
+    "jenkins": ["jenkins"], "github actions": ["github actions"],
+    "gitlab ci": ["gitlab ci", "gitlab-ci"], "prometheus": ["prometheus"], "grafana": ["grafana"],
+}
+MIN_SKILLS = 2          # skills a JD must mention
+MAX_REQUIRED_YEARS = 2  # skip jobs asking for a minimum above this
 
+MAX_PAGES = 2
 MAX_JD_CHECKS = 10
 # ---------------------
 
-URL = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+SEARCH_URL = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+DETAIL_URL = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{}"
 SEEN_FILE = "seen_jobs.json"
+REJECTED_FILE = "rejected_jobs.csv"
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -33,280 +50,242 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-EXP_RE = re.compile(
-    r"(?:(?:minimum|min\.?|at\s+least|up\s+to|over|more\s+than)\s+)?"
-    r"\d{1,2}(?:\.\d+)?(?:\s*(?:-|–|—|to)\s*\d{1,2}(?:\.\d+)?)?\s*\+?\s*"
-    r"(?:years?|yrs?)\b",
-    re.IGNORECASE,
+BAD_TITLE_RE = re.compile(
+    r"\b(senior|sr|lead|principal|staff|architect|manager|director)\b", re.IGNORECASE
 )
 
-NOT_WORK_EXP_AFTER = re.compile(
-    r"^\s*(?:of\s+)?(?:degree|bachelor|master|mba|b\.?\s?tech|b\.?\s?e\.?|m\.?\s?tech|"
-    r"diploma|undergraduate|college|university|course|program|ago|warranty|lock-?in|bond)\b",
+# "5+ years of experience", "3-5 yrs experience" (captures the lower number)
+YEARS_THEN_EXP = re.compile(
+    r"(?<![\d.])(?<!up to )(\d{1,2})(?:\.\d+)?\s*\+?\s*(?:(?:-|–|—|to)\s*\d{1,2}(?:\.\d+)?\s*\+?\s*)?"
+    r"(?:years?|yrs?)\b[^.]{0,40}?\bexp(?:erience)?\b",
     re.IGNORECASE,
 )
-
-NOT_WORK_EXP_BEFORE = re.compile(
-    r"\b(?:founded|established|incorporated|celebrat\w*|serving|in\s+business\s+for|"
-    r"around\s+for|history\s+of|for\s+over)\s*$",
-    re.IGNORECASE,
-)
-
-FRESHER_RE = re.compile(
-    r"\b(?:freshers?|no\s+(?:prior\s+)?experience\s+(?:needed|required)|0\s+experience)\b",
+# "Experience: 5 years", "experience required - 4+ yrs"
+EXP_THEN_YEARS = re.compile(
+    r"\bexperience(?:\s+required)?\s*[:\-–]\s*(?:(?:minimum|min\.?|at least)\s*)?"
+    r"(\d{1,2})(?:\.\d+)?\s*\+?\s*(?:(?:-|–|—|to)\s*\d{1,2}(?:\.\d+)?\s*\+?\s*)?(?:years?|yrs?)\b",
     re.IGNORECASE,
 )
 
 
 def load_seen():
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r") as f:
+    try:
+        with open(SEEN_FILE) as f:
             return json.load(f)
-    return []
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
 
 
-def save_seen(seen_ids):
-    with open(SEEN_FILE, "w") as f:
-        json.dump(seen_ids[-500:], f, indent=2)
+def save_seen(seen):
+    tmp = SEEN_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(seen[-2000:], f, indent=2)
+    os.replace(tmp, SEEN_FILE)  # never leaves a half-written file
+
+
+def fetch(session, url, **kwargs):
+    """GET that returns None on network errors instead of crashing."""
+    try:
+        return session.get(url, timeout=20, **kwargs)
+    except requests.RequestException as e:
+        print(f"Request failed: {type(e).__name__}")
+        return None
 
 
 def send_telegram(session, message, silent=False):
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    resp = session.post(
-        api_url,
-        json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
-            "disable_web_page_preview": True,
-            "disable_notification": silent,
-        },
-        timeout=15,
-    )
+    try:
+        resp = session.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message,
+                "disable_web_page_preview": True,
+                "disable_notification": silent,
+            },
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        print(f"Telegram failed: {type(e).__name__}")  # full error would expose the token
+        return False
     if resp.status_code != 200:
         print(f"Telegram error: {resp.status_code} - {resp.text}")
+    return resp.status_code == 200
 
 
-def has_keyword(text, keyword):
-    return bool(re.search(rf"\b{re.escape(keyword)}\b", text))
+# "4 years hands-on with AWS": no word "experience", but clearly about work
+YEARS_THEN_SKILL = re.compile(
+    r"(?<![\d.])(?<!up to )(\d{1,2})(?:\.\d+)?\s*\+?\s*(?:(?:-|–|—|to)\s*\d{1,2}(?:\.\d+)?\s*\+?\s*)?"
+    r"(?:years?|yrs?)\b[^.]{0,30}?(?:hands[- ]on|\b(?:"
+    + "|".join(re.escape(a) for names in SKILLS.values() for a in names)
+    + r"|devops)\b)",
+    re.IGNORECASE,
+)
+
+# lines that mention years but are not a requirement
+IGNORE_LINE = re.compile(
+    r"\b(?:preferred|nice to have|good to have|a plus|our company|we have|founded|established|"
+    r"in business|serving)\b|\d\s*-?\s*years?[\s-]+(?:of\s+)?(?:an?\s+)?(?:(?:engineering|cs)\s+)?(?:bachelor|degree|b\.?tech)",
+    re.IGNORECASE,
+)
 
 
-def extract_posted_time(jd_soup):
-    el = jd_soup.select_one("span.posted-time-ago__text")
-    if el:
-        txt = el.get_text(" ", strip=True)
-        if txt:
-            return txt
+def jd_to_text(element):
+    """Keep each bullet or paragraph on its own line."""
+    for tag in element.select("br"):
+        tag.replace_with("\n")
+    for tag in element.select("li, p, div"):
+        tag.insert_after("\n")
+    return element.get_text(" ").replace("\xa0", " ")
+
+
+def experience_lines(jd_text):
+    """Yield (line, years) for lines that state a real experience requirement."""
+    for line in re.split(r"\n|;|•|\.\s+(?=[A-Z])", jd_text):
+        if IGNORE_LINE.search(line):
+            continue
+        years = [
+            int(y)
+            for pattern in (YEARS_THEN_EXP, EXP_THEN_YEARS, YEARS_THEN_SKILL)
+            for y in pattern.findall(line)
+        ]
+        if years:
+            yield " ".join(line.split())[:120], years
+
+
+def senior_line(jd_text):
+    """Return the line that asks for too many years, or None."""
+    for line, years in experience_lines(jd_text):
+        if max(years) > MAX_REQUIRED_YEARS:
+            return line
     return None
 
 
-def extract_card_time(card):
-    t = card.select_one("time")
-    if t:
-        txt = t.get_text(" ", strip=True)
-        if txt:
-            return txt
-    return "Unknown"
+def matched_skills(jd_text):
+    return [
+        skill for skill, names in SKILLS.items()
+        if any(re.search(rf"\b{re.escape(n)}\b", jd_text, re.IGNORECASE) for n in names)
+    ]
 
 
-def extract_seniority(jd_soup):
-    for item in jd_soup.select("li.description__job-criteria-item"):
-        header = item.select_one("h3.description__job-criteria-subheader")
-        val = item.select_one("span.description__job-criteria-text")
-        if header and val and "seniority" in header.get_text(strip=True).lower():
-            return val.get_text(" ", strip=True)
+def log_rejected(title, reason, link):
+    rows = []
+    if os.path.exists(REJECTED_FILE):
+        with open(REJECTED_FILE, newline="", encoding="utf-8") as f:
+            rows = list(csv.reader(f))[1:]
+    rows = (rows + [[title, reason, link]])[-300:]  # keep the file small
+    with open(REJECTED_FILE, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["title", "reason", "link"])
+        writer.writerows(rows)
+
+
+def text_of(parent, selector, default="Unknown"):
+    el = parent.select_one(selector)
+    return el.get_text(" ", strip=True) if el else default
+
+
+def extract_seniority(soup):
+    for item in soup.select("li.description__job-criteria-item"):
+        if "seniority" in text_of(item, "h3", "").lower():
+            return text_of(item, "span", "Not listed")
     return "Not listed"
 
 
-def extract_exact_experience(jd_box):
-    if not jd_box:
-        return "JD not found"
-
-    # Re-parse a copy so original element stays untouched
-    box = BeautifulSoup(str(jd_box), "html.parser")
-    for br in box.select("br"):
-        br.replace_with("\n")
-    for block in box.select("li, p, div, h1, h2, h3, h4, tr"):
-        block.insert_after("\n")
-
-    raw_lines = box.get_text(separator=" ", strip=False)
-    raw_lines = raw_lines.replace("\xa0", " ").replace("–", "-").replace("—", "-")
-
-    parts = re.split(r"\n+|;\s*|•\s*|\.\s+(?=[A-Z])", raw_lines)
-    snippets = []
-    seen_snippets = set()
-
-    for part in parts:
-        line = re.sub(r"\s+", " ", part).strip(" -•:;,")
-        if not line:
-            continue
-
-        for m in EXP_RE.finditer(line):
-            before = line[max(0, m.start() - 30):m.start()]
-            after = line[m.end():min(len(line), m.end() + 30)]
-
-            if NOT_WORK_EXP_AFTER.search(after) or NOT_WORK_EXP_BEFORE.search(before):
-                continue
-
-            if len(line) <= 110:
-                snippet = line
-            else:
-                s = max(0, m.start() - 25)
-                e = min(len(line), m.end() + 70)
-                snippet = ("…" if s > 0 else "") + line[s:e].strip() + ("…" if e < len(line) else "")
-
-            key = snippet.lower()
-            if key not in seen_snippets:
-                seen_snippets.add(key)
-                snippets.append(snippet)
-                break
-
-        if len(snippets) >= 3:
+def search_jobs(session):
+    cards, start = [], 0
+    params = {"keywords": KEYWORDS, "location": LOCATION, "f_TPR": TIME_FILTER, "sortBy": "DD"}
+    for page_no in range(MAX_PAGES):
+        resp = fetch(session, SEARCH_URL, params={**params, "start": start})
+        if resp is None or resp.status_code != 200:
+            if page_no == 0 and (resp is None or resp.status_code != 429):
+                status = resp.status_code if resp is not None else "network error"
+                send_telegram(session, f"⚠️ LinkedIn search failed ({status}).", silent=True)
+            print(f"Search stopped on page {page_no + 1}.")
             break
-
-    if len(snippets) == 1:
-        return snippets[0]
-    if snippets:
-        return "\n  • " + "\n  • ".join(snippets)
-
-    fresher = FRESHER_RE.search(raw_lines)
-    if fresher:
-        return fresher.group(0)
-
-    return "Not stated in JD"
-
-
-def get_job_details(session, job_id):
-    detail_url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
-    resp = session.get(detail_url, timeout=20)
-    if resp.status_code == 429:
-        return "RATE_LIMITED"
-    if resp.status_code != 200:
-        return {
-            "jd_text": "",
-            "posted_time": None,
-            "seniority": "Not listed",
-            "exp_text": f"JD unavailable (HTTP {resp.status_code})",
-        }
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    jd_el = soup.select_one("div.show-more-less-html__markup")
-    jd_text = jd_el.get_text(" ", strip=True).lower() if jd_el else ""
-
-    return {
-        "jd_text": jd_text,
-        "posted_time": extract_posted_time(soup),
-        "seniority": extract_seniority(soup),
-        "exp_text": extract_exact_experience(jd_el),
-    }
+        page = BeautifulSoup(resp.text, "html.parser").select("div.base-card")
+        if not page:
+            break
+        cards += page
+        start += len(page)
+        time.sleep(random.uniform(2, 4))
+    return cards
 
 
 def check_jobs():
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    params = {
-        "keywords": KEYWORDS,
-        "location": LOCATION,
-        "f_TPR": TIME_FILTER,
-        "sortBy": "DD",
-        "start": 0,
-    }
-
-    resp = session.get(URL, params=params, timeout=20)
-    if resp.status_code != 200:
-        print(f"Search blocked or error: HTTP {resp.status_code}")
-        send_telegram(session, f"⚠️ LinkedIn search returned HTTP {resp.status_code}. Will retry next cycle.", silent=True)
-        return
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    cards = soup.select("div.base-card")
+    cards = search_jobs(session)
     seen = load_seen()
     seen_set = set(seen)
-    seen_changed = False
-    sent_count = 0
-    jd_checks = 0
+    jd_checks = sent = 0
+
+    def mark_seen(job_id):
+        seen.append(job_id)
+        seen_set.add(job_id)
+        save_seen(seen)
 
     for card in cards:
-        urn = card.get("data-entity-urn", "")
         link_el = card.select_one("a.base-card__full-link")
-        title_el = card.select_one("h3.base-search-card__title")
-        company_el = card.select_one("h4.base-search-card__subtitle")
-        loc_el = card.select_one("span.job-search-card__location")
-
-        if not link_el or not title_el:
+        title = text_of(card, "h3.base-search-card__title", "")
+        if not link_el or not title:
             continue
 
-        clean_link = link_el["href"].split("?")[0]
-        job_id = urn.split(":")[-1] if ":" in urn else clean_link.split("-")[-1]
+        link = link_el["href"].split("?")[0]
+        urn = card.get("data-entity-urn", "")
+        job_id = urn.split(":")[-1] if ":" in urn else link.split("-")[-1]
 
         if job_id in seen_set:
             continue
-
-        title = title_el.get_text(strip=True)
-        title_lower = title.lower()
-
-        if any(bad in title_lower for bad in BAD_TITLES):
-            seen.append(job_id)
-            seen_set.add(job_id)
-            seen_changed = True
+        if BAD_TITLE_RE.search(title):
+            log_rejected(title, "senior title", link)
+            mark_seen(job_id)
             continue
-
         if jd_checks >= MAX_JD_CHECKS:
-            print("Reached MAX_JD_CHECKS; remaining jobs will be checked next cycle.")
             break
 
-        time.sleep(random.uniform(2.0, 4.0))
-        details = get_job_details(session, job_id)
+        time.sleep(random.uniform(2, 4))
+        resp = fetch(session, DETAIL_URL.format(job_id))
         jd_checks += 1
 
-        if details == "RATE_LIMITED":
-            print("Hit HTTP 429 on JD fetch; stopping early for this cycle.")
+        if resp is not None and resp.status_code == 429:
+            print("Rate limited; stopping this run.")
             break
+        if resp is None or resp.status_code != 200:
+            continue  # not marked seen, so it can be retried
 
-        jd_text = details["jd_text"]
+        soup = BeautifulSoup(resp.text, "html.parser")
+        jd_el = soup.select_one("div.show-more-less-html__markup")
+        jd_text = jd_to_text(jd_el).strip() if jd_el else ""
+        if not jd_text:
+            continue  # retry later rather than skip the filters
 
-        seen.append(job_id)
-        seen_set.add(job_id)
-        seen_changed = True
+        skills = matched_skills(jd_text)
+        line = senior_line(jd_text)
+        if line or len(skills) < MIN_SKILLS:
+            reason = f"experience: {line}" if line else f"only {len(skills)} skill(s)"
+            log_rejected(title, reason, link)
+            mark_seen(job_id)
+            continue
 
-        if jd_text:
-            if any(bad in jd_text for bad in EXCLUDE_PHRASES):
-                continue
-            if MUST_HAVE_SKILLS and not any(has_keyword(jd_text, s) for s in MUST_HAVE_SKILLS):
-                continue
-
-        company = company_el.get_text(strip=True) if company_el else "Unknown"
-        location = loc_el.get_text(strip=True) if loc_el else "Unknown"
-        posted_time = details["posted_time"] or extract_card_time(card)
-        seniority = details["seniority"]
-        exp_text = details["exp_text"]
-        matched_skills = [s for s in MUST_HAVE_SKILLS if has_keyword(jd_text, s)] if jd_text else []
-        skills_str = ", ".join(matched_skills) if matched_skills else "None"
-
-        msg = (
+        years = [text for text, _ in experience_lines(jd_text)]
+        posted = text_of(soup, "span.posted-time-ago__text", text_of(card, "time"))
+        message = (
             f"🚀 New DevOps Job\n\n"
             f"💼 Role: {title}\n"
-            f"🏢 {company}\n"
-            f"📍 {location}\n"
-            f"🕒 {posted_time} | 📊 {seniority}\n"
-            f"📝 Exp (JD): {exp_text}\n"
-            f"🛠 Matched: {skills_str}\n"
-            f"🔗 {clean_link}"
+            f"🏢 {text_of(card, 'h4.base-search-card__subtitle')}\n"
+            f"📍 {text_of(card, 'span.job-search-card__location')}\n"
+            f"🕒 {posted} | 📊 {extract_seniority(soup)}\n"
+            f"📝 Exp (JD): {'; '.join(years[:3]) or 'Not detected, check JD'}\n"
+            f"🛠 Matched: {', '.join(skills)}\n"
+            f"🔗 {link}"
         )
-        send_telegram(session, msg)
-        sent_count += 1
+        if send_telegram(session, message):
+            mark_seen(job_id)
+            sent += 1
 
-    if seen_changed:
-        save_seen(seen)
-
-    if sent_count == 0:
-        send_telegram(
-            session,
-            f"ℹ️ Checked LinkedIn ({len(cards)} listings scanned) — no new matching DevOps jobs right now.",
-            silent=True,
-        )
-
-    print(f"Checked {len(cards)} cards | Read {jd_checks} JDs | Sent {sent_count} alerts.")
+    save_seen(seen)
+    print(f"Found {len(cards)} cards | Read {jd_checks} JDs | Sent {sent} alerts.")
 
 
 if __name__ == "__main__":
