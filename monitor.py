@@ -191,23 +191,63 @@ def extract_seniority(soup):
     return "Not listed"
 
 
-def search_jobs(session):
+def extract_job_id(card, link):
+    urn = card.get("data-entity-urn", "")
+    if ":" in urn:
+        return urn.split(":")[-1].strip()
+    match = re.search(r"(\d+)/?$", link)
+    return match.group(1) if match else link.rstrip("/").split("-")[-1]
+
+
+def search_jobs(session, seen_set):
     cards, start = [], 0
     params = {"keywords": KEYWORDS, "location": LOCATION, "f_TPR": TIME_FILTER, "sortBy": "DD"}
     for page_no in range(MAX_PAGES):
-        resp = fetch(session, SEARCH_URL, params={**params, "start": start})
-        if resp is None or resp.status_code != 200:
-            if page_no == 0 and (resp is None or resp.status_code != 429):
-                status = resp.status_code if resp is not None else "network error"
-                send_telegram(session, f"⚠️ LinkedIn search failed ({status}).", silent=True)
-            print(f"Search stopped on page {page_no + 1}.")
-            break
+        resp = None
+        max_attempts = 2 if page_no == 0 else 1
+        for attempt in range(max_attempts):
+            resp = fetch(session, SEARCH_URL, params={**params, "start": start})
+            if resp is not None and resp.status_code == 200:
+                break
+            status = resp.status_code if resp is not None else "network error"
+            retry_after = resp.headers.get("Retry-After") if resp is not None else None
+            if attempt < max_attempts - 1 and (resp is None or resp.status_code in (429, 500, 502, 503, 504)):
+                try:
+                    wait_sec = max(10, min(int(retry_after), 30)) if retry_after else random.uniform(12, 20)
+                except ValueError:
+                    wait_sec = random.uniform(12, 20)
+                print(
+                    f"Page {page_no + 1} attempt {attempt + 1} failed "
+                    f"(status={status}, retry_after={retry_after}); retrying in {wait_sec:.0f}s..."
+                )
+                time.sleep(wait_sec)
+            else:
+                print(f"Search stopped on page {page_no + 1} (status={status}, retry_after={retry_after}).")
+                if resp is not None and resp.status_code != 429:
+                    snippet = " ".join(resp.text[:200].split())
+                    print(f"Response preview: {snippet}")
+                if page_no == 0 and (resp is None or resp.status_code != 429):
+                    send_telegram(session, f"⚠️ LinkedIn search failed ({status}).", silent=True)
+                return cards
+
         page = BeautifulSoup(resp.text, "html.parser").select("div.base-card")
         if not page:
             break
         cards += page
+
+        # Skip extra pages when every card on this page is already seen
+        page_ids = []
+        for card in page:
+            link_el = card.select_one("a.base-card__full-link")
+            if link_el and link_el.get("href"):
+                page_ids.append(extract_job_id(card, link_el["href"].split("?")[0]))
+        if page_ids and all(jid in seen_set for jid in page_ids):
+            print(f"Page {page_no + 1} only contained seen jobs; skipping remaining pages.")
+            break
+
         start += len(page)
-        time.sleep(random.uniform(2, 4))
+        if page_no < MAX_PAGES - 1:
+            time.sleep(random.uniform(2, 4))
     return cards
 
 
@@ -215,9 +255,9 @@ def check_jobs():
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    cards = search_jobs(session)
     seen = load_seen()
     seen_set = set(seen)
+    cards = search_jobs(session, seen_set)
     jd_checks = sent = 0
 
     def mark_seen(job_id):
@@ -228,12 +268,11 @@ def check_jobs():
     for card in cards:
         link_el = card.select_one("a.base-card__full-link")
         title = text_of(card, "h3.base-search-card__title", "")
-        if not link_el or not title:
+        if not link_el or not link_el.get("href") or not title:
             continue
 
         link = link_el["href"].split("?")[0]
-        urn = card.get("data-entity-urn", "")
-        job_id = urn.split(":")[-1] if ":" in urn else link.split("-")[-1]
+        job_id = extract_job_id(card, link)
 
         if job_id in seen_set:
             continue
@@ -249,15 +288,23 @@ def check_jobs():
         jd_checks += 1
 
         if resp is not None and resp.status_code == 429:
-            print("Rate limited; stopping this run.")
+            retry_after = resp.headers.get("Retry-After")
+            print(f"Rate limited on JD {job_id} (status=429, retry_after={retry_after}); stopping this run.")
             break
+        if resp is not None and resp.status_code in (404, 410):
+            print(f"Job {job_id} removed (HTTP {resp.status_code}); marking seen.")
+            mark_seen(job_id)
+            continue
         if resp is None or resp.status_code != 200:
+            status = resp.status_code if resp is not None else "network error"
+            print(f"Skipped JD {job_id} (status={status}); will retry next run.")
             continue  # not marked seen, so it can be retried
 
         soup = BeautifulSoup(resp.text, "html.parser")
         jd_el = soup.select_one("div.show-more-less-html__markup")
         jd_text = jd_to_text(jd_el).strip() if jd_el else ""
         if not jd_text:
+            print(f"Skipped JD {job_id} (empty JD markup); will retry next run.")
             continue  # retry later rather than skip the filters
 
         skills = matched_skills(jd_text)
